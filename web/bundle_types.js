@@ -296,6 +296,10 @@ function colorBundleLinks(graph) {
     }
 }
 
+function ceilTo10(value) {
+    return Math.ceil((Number(value) || 0) / 10) * 10;
+}
+
 function fitNodeSize(node, allowShrink = false) {
     if (!node || typeof node.computeSize !== "function" || typeof node.setSize !== "function") {
         return;
@@ -305,8 +309,8 @@ function fitNodeSize(node, allowShrink = false) {
         if (!Array.isArray(req) || req.length < 2) return;
         const curW = typeof node.size?.[0] === "number" ? node.size[0] : MIN_NODE_WIDTH;
         const curH = typeof node.size?.[1] === "number" ? node.size[1] : MIN_NODE_HEIGHT;
-        const nextW = Math.max(MIN_NODE_WIDTH, curW, req[0] || 0);
-        const nextH = Math.max(MIN_NODE_HEIGHT, allowShrink ? (req[1] || 0) : Math.max(curH, req[1] || 0));
+        const nextW = ceilTo10(Math.max(MIN_NODE_WIDTH, curW, req[0] || 0));
+        const nextH = ceilTo10(Math.max(MIN_NODE_HEIGHT, allowShrink ? (req[1] || 0) : Math.max(curH, req[1] || 0)));
         if (nextW !== curW || nextH !== curH) {
             node.setSize([nextW, nextH]);
         }
@@ -333,8 +337,9 @@ function applyBundleInputLabel(node, bundleLabel) {
     const inputSlot = node?.inputs?.[0];
     if (!inputSlot) return;
     const clean = (typeof bundleLabel === "string" && bundleLabel.trim()) ? bundleLabel.trim() : "bundle";
+    const lower = clean.toLowerCase();
     inputSlot.name = "bundle";
-    inputSlot.label = clean;
+    inputSlot.label = lower;
     applyBundleStyle(inputSlot);
 }
 
