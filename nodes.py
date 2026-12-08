@@ -4,9 +4,9 @@ MAX_SLOTS = 64
 
 
 class AnyType(str):
-    """Wildcard type compatible with any ComfyUI socket type."""
+    """Wildcard socket type compatible with any ComfyUI type."""
 
-    def __ne__(self, __value: object) -> bool:
+    def __ne__(self, value: object) -> bool:
         return False
 
 
@@ -15,75 +15,21 @@ ANY = AnyType("*")
 
 def _normalize_label(raw_name, fallback, uppercase=False):
     text = str(raw_name).strip() if raw_name is not None else ""
-    base = text if text else fallback
-    cleaned = "_".join(base.split())
+    cleaned = "_".join((text or fallback).split())
     return cleaned.upper() if uppercase else cleaned.lower()
 
 
-def _is_bundle_value(val):
-    return (
-        isinstance(val, dict)
-        and val.get("type") == "BUNDLE_DATA"
-        and isinstance(val.get("items"), list)
-    )
-
-
-def _make_item(name, value, is_bundle=None):
-    return {
-        "name": name,
-        "value": value,
-        "is_bundle": _is_bundle_value(value) if is_bundle is None else bool(is_bundle),
-    }
-
-
-def _extract_bundle_items(bundle, meta_map=None):
-    meta = meta_map if isinstance(meta_map, dict) else {}
-
-    if _is_bundle_value(bundle):
-        items = []
-        for idx, entry in enumerate(bundle["items"]):
-            default_name = meta.get(f"input_{idx + 1}") or f"wire_{idx + 1}"
-            if isinstance(entry, dict) and "value" in entry:
-                raw_name = entry.get("name") or default_name
-                items.append(
-                    _make_item(
-                        _normalize_label(raw_name, f"WIRE_{idx + 1}", uppercase=True),
-                        entry["value"],
-                        entry.get("is_bundle"),
-                    )
-                )
-            else:
-                items.append(
-                    _make_item(
-                        _normalize_label(default_name, f"WIRE_{idx + 1}", uppercase=True),
-                        entry,
-                    )
-                )
-        return items
-
-    if isinstance(bundle, dict) and isinstance(bundle.get("slots"), list):
-        return [
-            _make_item(
-                _normalize_label(
-                    meta.get(f"input_{i + 1}") or f"wire_{i + 1}",
-                    f"WIRE_{i + 1}",
-                    uppercase=True,
-                ),
-                val,
-            )
-            for i, val in enumerate(bundle["slots"])
-        ]
-
-    if isinstance(bundle, (list, tuple)):
-        return [
-            _make_item(
-                _normalize_label(f"wire_{i + 1}", f"WIRE_{i + 1}", uppercase=True),
-                val,
-            )
-            for i, val in enumerate(bundle)
-        ]
-
-    return []
+def _parse_json_dict(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
 
 
 def _parse_active_indices(raw_indices, max_len):
@@ -95,16 +41,50 @@ def _parse_active_indices(raw_indices, max_len):
         return None
     if not isinstance(parsed, list):
         return None
-    indices = []
-    for item in parsed:
-        if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < max_len:
-            indices.append(item)
-    return indices
+    return [
+        idx
+        for idx in parsed
+        if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < max_len
+    ]
+
+
+def _extract_bundle_items(bundle, meta_map=None):
+    meta = meta_map if isinstance(meta_map, dict) else {}
+
+    if isinstance(bundle, dict) and bundle.get("type") == "BUNDLE_DATA" and isinstance(bundle.get("items"), list):
+        items = []
+        for idx, entry in enumerate(bundle["items"]):
+            fallback_meta = meta.get(f"input_{idx + 1}") or f"wire_{idx + 1}"
+            if isinstance(entry, dict) and "value" in entry:
+                name = _normalize_label(entry.get("name") or fallback_meta, f"WIRE_{idx + 1}", uppercase=True)
+                val = entry["value"]
+            else:
+                name = _normalize_label(fallback_meta, f"WIRE_{idx + 1}", uppercase=True)
+                val = entry
+            items.append({"name": name, "value": val})
+        return items
+
+    if isinstance(bundle, dict) and isinstance(bundle.get("slots"), list):
+        raw_list = bundle["slots"]
+    elif isinstance(bundle, (list, tuple)):
+        raw_list = bundle
+    else:
+        return []
+
+    return [
+        {
+            "name": _normalize_label(
+                meta.get(f"input_{i + 1}") or f"wire_{i + 1}",
+                f"WIRE_{i + 1}",
+                uppercase=True,
+            ),
+            "value": val,
+        }
+        for i, val in enumerate(raw_list)
+    ]
 
 
 class BundleWires:
-    """Collects multiple inputs of any type into a single BUNDLE wire."""
-
     DESCRIPTION = (
         "Collects multiple inputs of any type into a single white BUNDLE wire. "
         "Dynamically expands as inputs are connected, up to 64 inputs."
@@ -115,9 +95,7 @@ class BundleWires:
         return {
             "required": {},
             "optional": {f"input_{i}": (ANY,) for i in range(1, MAX_SLOTS + 1)},
-            "hidden": {
-                "wire_meta": "STRING",
-            },
+            "hidden": {"wire_meta": "STRING"},
         }
 
     @classmethod
@@ -130,39 +108,28 @@ class BundleWires:
     CATEGORY = "utils/bundle"
 
     def bundle(self, wire_meta=None, **kwargs):
-        meta_map = {}
-        if isinstance(wire_meta, str) and wire_meta.strip():
-            try:
-                parsed = json.loads(wire_meta)
-                if isinstance(parsed, dict):
-                    meta_map = parsed
-            except Exception:
-                meta_map = {}
-
+        meta_map = _parse_json_dict(wire_meta)
         items = []
         for i in range(1, MAX_SLOTS + 1):
             key = f"input_{i}"
             if key in kwargs:
                 val = kwargs[key]
                 raw_name = meta_map.get(key) or key
+                is_bundle = isinstance(val, dict) and val.get("type") == "BUNDLE_DATA"
                 items.append({
                     "name": _normalize_label(raw_name, f"wire_{i}", uppercase=False),
-                    "is_bundle": _is_bundle_value(val),
+                    "is_bundle": is_bundle,
                     "value": val,
                 })
 
-        return (
-            {
-                "type": "BUNDLE_DATA",
-                "version": 3,
-                "items": items,
-            },
-        )
+        return ({
+            "type": "BUNDLE_DATA",
+            "version": 3,
+            "items": items,
+        },)
 
 
 class UnbundleWires:
-    """Unpacks a BUNDLE wire into individual outputs with a BUNDLE pass-through slot."""
-
     DESCRIPTION = (
         "Unpacks a BUNDLE wire back into individual outputs alongside a BUNDLE pass-through output."
     )
@@ -170,12 +137,8 @@ class UnbundleWires:
     @classmethod
     def INPUT_TYPES(cls):
         return {
-            "required": {
-                "bundle": ("BUNDLE",),
-            },
-            "optional": {
-                "active_item_indices": ("STRING", {"default": ""}),
-            },
+            "required": {"bundle": ("BUNDLE",)},
+            "optional": {"active_item_indices": ("STRING", {"default": ""})},
         }
 
     RETURN_TYPES = tuple(ANY for _ in range(MAX_SLOTS + 1))
@@ -185,24 +148,18 @@ class UnbundleWires:
 
     def unbundle(self, bundle, active_item_indices=""):
         items = _extract_bundle_items(bundle)
-        pass_through_val = (
+        pass_through = (
             bundle
             if isinstance(bundle, dict)
             else {"type": "BUNDLE_DATA", "version": 3, "items": []}
         )
-        outputs = [pass_through_val]
 
         selected = _parse_active_indices(active_item_indices, len(items))
-        if selected is not None:
-            for item_idx in selected:
-                if len(outputs) >= MAX_SLOTS + 1:
-                    break
-                outputs.append(items[item_idx]["value"])
-        else:
-            for item in items[:MAX_SLOTS]:
-                if len(outputs) >= MAX_SLOTS + 1:
-                    break
-                outputs.append(item["value"])
+        indices = selected if selected is not None else list(range(len(items)))
+
+        outputs = [pass_through]
+        for idx in indices[:MAX_SLOTS]:
+            outputs.append(items[idx]["value"])
 
         outputs.extend([None] * (MAX_SLOTS + 1 - len(outputs)))
         return tuple(outputs[: MAX_SLOTS + 1])

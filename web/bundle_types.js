@@ -1,7 +1,8 @@
 import { app } from "../../scripts/app.js";
 
 const MAX_SLOTS = 64;
-const MIN_NODE_WIDTH = 180;
+const MIN_NODE_WIDTH = 210;
+const MIN_NODE_HEIGHT = 40;
 const BUNDLE_COLOR = "#FFFFFF";
 const PASTE_WINDOW_MS = 400;
 
@@ -21,165 +22,131 @@ let settleUntil = 0;
 let configSettleTimer = null;
 let syncScheduled = false;
 
-function markPaste() {
+const markPaste = () => {
     pasteUntil = performance.now() + PASTE_WINDOW_MS;
-}
-
-function isPasting() {
-    return performance.now() <= pasteUntil;
-}
-
-function isSafeToMutateLinks() {
-    return !isConfiguring && performance.now() > settleUntil;
-}
+};
+const isPasting = () => performance.now() <= pasteUntil;
+const isSafeToMutateLinks = () => !isConfiguring && performance.now() > settleUntil;
+const isBundleType = (t) => typeof t === "string" && t.trim().toUpperCase() === "BUNDLE";
 
 function getGraphs(preferred = null) {
-    const graphs = [];
+    const out = [];
     const seen = new Set();
     for (const g of [preferred, app.canvas?.graph, app.graph]) {
         if (g && !seen.has(g)) {
             seen.add(g);
-            graphs.push(g);
+            out.push(g);
         }
     }
-    return graphs;
+    return out;
 }
 
-function createContext() {
-    return {
-        nodes: new Map(),
-        links: new Map(),
-        dirtyGraphs: new Set(),
-    };
-}
-
-function getGraphOfNode(node, ctx = null) {
-    const g = node?.graph || app.canvas?.graph || app.graph || null;
-    if (g && ctx) ctx.dirtyGraphs.add(g);
-    return g;
-}
-
-function getLinksOfGraph(graph) {
+function getGraphLinks(graph) {
     if (!graph?.links) return [];
     if (graph.links instanceof Map) return [...graph.links.values()];
     return Array.isArray(graph.links) ? graph.links : Object.values(graph.links);
 }
 
-function getLink(graph, linkId, ctx = null) {
+function findLink(graph, linkId) {
     if (linkId == null) return null;
-    const key = `${graph?.id ?? "root"}:${linkId}`;
-    if (ctx?.links.has(key)) return ctx.links.get(key);
-
     for (const g of getGraphs(graph)) {
-        const map = g?.links;
-        if (!map) continue;
-        const found = typeof map.get === "function" ? map.get(linkId) : map[linkId];
-        if (found) {
-            ctx?.links.set(key, found);
-            return found;
-        }
+        const links = g?.links;
+        if (!links) continue;
+        const found = typeof links.get === "function" ? links.get(linkId) : links[linkId];
+        if (found) return found;
     }
-    ctx?.links.set(key, null);
     return null;
 }
 
-function getNode(graph, nodeId, ctx = null) {
+function findNode(graph, nodeId) {
     if (nodeId == null) return null;
-    const key = `${graph?.id ?? "root"}:${nodeId}`;
-    if (ctx?.nodes.has(key)) return ctx.nodes.get(key);
-
     for (const g of getGraphs(graph)) {
         const found = g?.getNodeById?.(nodeId);
-        if (found) {
-            ctx?.nodes.set(key, found);
-            return found;
-        }
+        if (found) return found;
     }
-    ctx?.nodes.set(key, null);
     return null;
 }
 
-function walkNodes(rootGraph, visit, visited = new Set(), ctx = null) {
+function getSlotLinkIds(slot) {
+    if (!slot?.links) return [];
+    const raw = Array.isArray(slot.links)
+        ? slot.links
+        : slot.links instanceof Set
+            ? [...slot.links]
+            : [];
+    return raw.filter((id) => id != null);
+}
+
+function walkAllNodes(rootGraph, visit, visited = new Set()) {
     if (!rootGraph || visited.has(rootGraph)) return;
     visited.add(rootGraph);
-
-    const nodes = rootGraph._nodes || rootGraph.nodes || [];
-    for (const node of nodes) {
+    for (const node of rootGraph._nodes || rootGraph.nodes || []) {
         if (!node) continue;
-        if (ctx && node.id != null) {
-            ctx.nodes.set(`${rootGraph.id ?? "root"}:${node.id}`, node);
-        }
         visit(node, rootGraph);
-        if (node.subgraph) {
-            walkNodes(node.subgraph, visit, visited, ctx);
-        }
+        if (node.subgraph) walkAllNodes(node.subgraph, visit, visited);
     }
-}
-
-function getSlotLinks(slot) {
-    if (!slot?.links) return [];
-    if (Array.isArray(slot.links)) return slot.links.filter((id) => id != null);
-    if (slot.links instanceof Set) return [...slot.links].filter((id) => id != null);
-    return [];
-}
-
-function isBundleType(t) {
-    return typeof t === "string" && t.trim().toUpperCase() === "BUNDLE";
 }
 
 function isReroute(node) {
     if (!node) return false;
     if (node.isReroute) return true;
-    const name = String(node.type || node.comfyClass || node.constructor?.name || "");
-    return name === "Reroute" || name.includes("Reroute");
+    const cls = String(node.type || node.comfyClass || node.constructor?.name || "");
+    return cls === "Reroute" || cls.includes("Reroute");
 }
 
-function isSubgraphIn(node, link) {
-    if (link && (link.origin_id === -10 || link.origin_id === "-10")) return true;
-    if (!node) return false;
-    if (node.id === -10 || node.id === "-10") return true;
-    return String(node.type || node.comfyClass || node.constructor?.name || "").includes("SubgraphInput");
-}
-
-function isSubgraphOut(node, link) {
+function isSubgraphBoundary(node, link, kind) {
+    if (kind === "in") {
+        if (link && (link.origin_id === -10 || link.origin_id === "-10")) return true;
+        if (node && (node.id === -10 || node.id === "-10")) return true;
+        return String(node?.type || node?.comfyClass || "").includes("SubgraphInput");
+    }
     if (link && (link.target_id === -20 || link.target_id === "-20")) return true;
-    if (!node) return false;
-    if (node.id === -20 || node.id === "-20") return true;
-    return String(node.type || node.comfyClass || node.constructor?.name || "").includes("SubgraphOutput");
+    if (node && (node.id === -20 || node.id === "-20")) return true;
+    return String(node?.type || node?.comfyClass || "").includes("SubgraphOutput");
 }
 
-function findSubgraphNode(subgraph, ctx = null) {
+function findSubgraphOwner(subgraph) {
     if (!subgraph) return null;
     if (subgraph.subgraphNode) return subgraph.subgraphNode;
     if (subgraph.subgraph_node) return subgraph.subgraph_node;
-
-    let match = null;
+    let owner = null;
     for (const g of getGraphs()) {
-        walkNodes(g, (n) => {
-            if (!match && n.subgraph === subgraph) match = n;
-        }, new Set(), ctx);
-        if (match) break;
+        walkAllNodes(g, (n) => {
+            if (!owner && n.subgraph === subgraph) owner = n;
+        });
+        if (owner) break;
     }
-    return match;
+    return owner;
 }
 
-function matchSlot(slots, candidate, fallback) {
+function matchSlotIndex(slots, candidate, fallback) {
     if (!Array.isArray(slots) || !candidate) return fallback;
     if (candidate.id != null) {
         const idx = slots.findIndex((s) => s.id === candidate.id);
         if (idx !== -1) return idx;
     }
     if (candidate.name != null) {
-        const lower = String(candidate.name).toLowerCase();
-        const idx = slots.findIndex((s) => String(s.name || "").toLowerCase() === lower);
+        const target = String(candidate.name).toLowerCase();
+        const idx = slots.findIndex((s) => String(s.name || "").toLowerCase() === target);
         if (idx !== -1) return idx;
     }
     return fallback;
 }
 
-function traceUpstream(node, inputIdx, visited = new Set(), ctx = null) {
+function isGenericSlotName(val) {
+    return typeof val !== "string" || val.trim() === "" || /^(output|input)_\d+$/i.test(val.trim());
+}
+
+function extractLabelFromSlot(slot) {
+    if (!slot) return null;
+    if (!isGenericSlotName(slot.label)) return slot.label.trim();
+    if (!isGenericSlotName(slot.name)) return slot.name.trim();
+    return null;
+}
+
+function traceUpstream(node, inputIdx, visited = new Set()) {
     if (!node) return null;
-    const graph = getGraphOfNode(node, ctx);
+    const graph = node.graph || app.canvas?.graph || app.graph;
     const key = `${graph?.id ?? "root"}:${node.id}:in:${inputIdx}`;
     if (visited.has(key)) return null;
     visited.add(key);
@@ -187,84 +154,70 @@ function traceUpstream(node, inputIdx, visited = new Set(), ctx = null) {
     const slot = node.inputs?.[inputIdx];
     if (!slot || slot.link == null) return null;
 
-    const link = getLink(graph, slot.link, ctx);
+    const link = findLink(graph, slot.link);
     if (!link) return null;
 
-    const origin = getNode(graph, link.origin_id, ctx);
+    const origin = findNode(graph, link.origin_id);
 
-    if (isSubgraphIn(origin, link)) {
+    if (isSubgraphBoundary(origin, link, "in")) {
         const sg = origin?.graph || graph;
-        const sgNode = findSubgraphNode(sg, ctx);
+        const sgNode = findSubgraphOwner(sg);
         if (!sgNode) return null;
         const sgSlot = sg?.inputs?.[link.origin_slot];
         const parentIdx = sgSlot && Array.isArray(sgNode.inputs)
-            ? matchSlot(sgNode.inputs, sgSlot, link.origin_slot)
+            ? matchSlotIndex(sgNode.inputs, sgSlot, link.origin_slot)
             : link.origin_slot;
-        return traceUpstream(sgNode, parentIdx, visited, ctx);
+        const parentInputSlot = sgNode.inputs?.[parentIdx] || sgSlot || null;
+        const up = traceUpstream(sgNode, parentIdx, visited);
+        if (!up) return null;
+        return {
+            ...up,
+            boundarySlot: up.boundarySlot || parentInputSlot,
+        };
     }
 
     if (!origin) return null;
-    if (isReroute(origin)) {
-        return traceUpstream(origin, 0, visited, ctx);
-    }
+    if (isReroute(origin)) return traceUpstream(origin, 0, visited);
 
     const outSlot = origin.outputs?.[link.origin_slot] || null;
     if (origin.subgraph) {
         const innerSg = origin.subgraph;
         const innerSgSlot = innerSg.outputs?.[link.origin_slot];
         const innerIdx = innerSgSlot && Array.isArray(innerSg.outputs)
-            ? matchSlot(innerSg.outputs, innerSgSlot, link.origin_slot)
+            ? matchSlotIndex(innerSg.outputs, innerSgSlot, link.origin_slot)
             : link.origin_slot;
 
-        const sgNodes = innerSg._nodes || innerSg.nodes || [];
-        for (const sn of sgNodes) {
+        for (const sn of innerSg._nodes || innerSg.nodes || []) {
             if (!Array.isArray(sn.outputs)) continue;
             for (let oi = 0; oi < sn.outputs.length; oi++) {
-                for (const lid of getSlotLinks(sn.outputs[oi])) {
-                    const slink = getLink(innerSg, lid, ctx);
+                for (const lid of getSlotLinkIds(sn.outputs[oi])) {
+                    const slink = findLink(innerSg, lid);
                     if (!slink) continue;
-                    const tnode = getNode(innerSg, slink.target_id, ctx);
-                    if (!isSubgraphOut(tnode, slink)) continue;
+                    const tnode = findNode(innerSg, slink.target_id);
+                    if (!isSubgraphBoundary(tnode, slink, "out")) continue;
                     if (slink.target_slot === innerIdx || slink.target_slot === link.origin_slot) {
                         if (isReroute(sn)) {
-                            const up = traceUpstream(sn, 0, new Set(visited), ctx);
+                            const up = traceUpstream(sn, 0, new Set(visited));
                             if (up) return { ...up, boundarySlot: up.boundarySlot || outSlot };
                         }
-                        return {
-                            node: sn,
-                            slotIndex: oi,
-                            link: slink,
-                            graph: getGraphOfNode(sn, ctx),
-                            boundarySlot: outSlot,
-                        };
+                        return { node: sn, slotIndex: oi, boundarySlot: outSlot };
                     }
                 }
             }
         }
     }
 
-    return {
-        node: origin,
-        slotIndex: link.origin_slot,
-        link,
-        graph: getGraphOfNode(origin, ctx),
-        boundarySlot: outSlot,
-    };
+    return { node: origin, slotIndex: link.origin_slot, boundarySlot: outSlot };
 }
 
 function formatLabel(raw, fallback, uppercase) {
     const str = raw != null ? String(raw).trim() : "";
-    const base = str || fallback;
-    const cleaned = base.replace(/\s+/g, "_");
+    const cleaned = (str || fallback).replace(/\s+/g, "_");
     return uppercase ? cleaned.toUpperCase() : cleaned.toLowerCase();
 }
 
-function isGenericSlotName(val) {
-    return typeof val !== "string" || val.trim() === "" || /^(output|input)_\d+$/i.test(val.trim());
-}
-
-function getUpstreamInfo(node, inputIdx, ctx = null) {
-    const traced = traceUpstream(node, inputIdx, new Set(), ctx);
+function getUpstreamInfo(node, inputIdx) {
+    const traced = traceUpstream(node, inputIdx);
     if (!traced) return { type: "*", name: null };
 
     const outSlot = traced.node?.outputs?.[traced.slotIndex];
@@ -275,10 +228,8 @@ function getUpstreamInfo(node, inputIdx, ctx = null) {
     const type = !rawType || rawType === "*" ? "*" : String(rawType).trim();
 
     const candidates = [
-        !isGenericSlotName(outSlot?.label) ? outSlot.label : null,
-        !isGenericSlotName(bSlot?.label) ? bSlot.label : null,
-        !isGenericSlotName(outSlot?.name) ? outSlot.name : null,
-        !isGenericSlotName(bSlot?.name) ? bSlot.name : null,
+        extractLabelFromSlot(outSlot),
+        extractLabelFromSlot(bSlot),
         outSlot?.label,
         bSlot?.label,
         outSlot?.name,
@@ -288,9 +239,8 @@ function getUpstreamInfo(node, inputIdx, ctx = null) {
     const nonType = candidates.find(
         (c) => type === "*" || c.trim().toLowerCase() !== type.toLowerCase()
     );
-    const chosen = (nonType || candidates[0] || (type !== "*" ? type : "")).trim() || null;
-
-    return { type, name: chosen };
+    const name = (nonType || candidates[0] || (type !== "*" ? type : "")).trim() || null;
+    return { type, name };
 }
 
 function applyWildcardStyle(slot) {
@@ -324,15 +274,15 @@ function registerBundleColor() {
     }
 }
 
-function colorBundleLinks(graph, ctx = null) {
+function colorBundleLinks(graph) {
     if (!graph) return;
-    for (const link of getLinksOfGraph(graph)) {
+    for (const link of getGraphLinks(graph)) {
         if (!link) continue;
-        const origin = getNode(graph, link.origin_id, ctx);
-        const target = getNode(graph, link.target_id, ctx);
+        const origin = findNode(graph, link.origin_id);
+        const target = findNode(graph, link.target_id);
         const oSlot = origin?.outputs?.[link.origin_slot];
         const tSlot = target?.inputs?.[link.target_slot];
-        const rerouteSrc = isReroute(origin) ? traceUpstream(origin, 0, new Set(), ctx) : null;
+        const rerouteSrc = isReroute(origin) ? traceUpstream(origin, 0) : null;
         const rerouteSlot = rerouteSrc?.node?.outputs?.[rerouteSrc?.slotIndex];
 
         if (
@@ -344,150 +294,111 @@ function colorBundleLinks(graph, ctx = null) {
             link.color = BUNDLE_COLOR;
         }
     }
-    ctx?.dirtyGraphs.add(graph);
 }
 
-function flushContext(ctx) {
-    if (!ctx) return;
-    registerBundleColor();
-    for (const g of ctx.dirtyGraphs) {
-        colorBundleLinks(g, ctx);
-        g.setDirtyCanvas?.(true, true);
-    }
-    ctx.dirtyGraphs.clear();
-}
-
-function growNodeToFit(node, ctx = null) {
+function fitNodeSize(node, allowShrink = false) {
     if (!node || typeof node.computeSize !== "function" || typeof node.setSize !== "function") {
         return;
     }
-
     const apply = () => {
         const req = node.computeSize();
         if (!Array.isArray(req) || req.length < 2) return;
-
         const curW = typeof node.size?.[0] === "number" ? node.size[0] : MIN_NODE_WIDTH;
-        const curH = typeof node.size?.[1] === "number" ? node.size[1] : 0;
-
-        const targetW = Math.max(MIN_NODE_WIDTH, curW, req[0] || 0);
-        const targetH = Math.max(curH, req[1] || 0);
-
-        if (targetW > curW || targetH > curH) {
-            node.setSize([targetW, targetH]);
+        const curH = typeof node.size?.[1] === "number" ? node.size[1] : MIN_NODE_HEIGHT;
+        const nextW = Math.max(MIN_NODE_WIDTH, curW, req[0] || 0);
+        const nextH = Math.max(MIN_NODE_HEIGHT, allowShrink ? (req[1] || 0) : Math.max(curH, req[1] || 0));
+        if (nextW !== curW || nextH !== curH) {
+            node.setSize([nextW, nextH]);
         }
-
-        const g = getGraphOfNode(node, ctx);
-        if (ctx && g) ctx.dirtyGraphs.add(g);
-        else node.setDirtyCanvas?.(true, true);
+        (node.graph || app.canvas?.graph || app.graph)?.setDirtyCanvas?.(true, true);
     };
-
     apply();
     requestAnimationFrame(apply);
 }
 
-function refitHeightToOutputs(node, ctx = null) {
-    if (!node || typeof node.computeSize !== "function" || typeof node.setSize !== "function") {
-        return;
-    }
-
-    const apply = () => {
-        const req = node.computeSize();
-        if (!Array.isArray(req) || req.length < 2) return;
-
-        const curW = typeof node.size?.[0] === "number" ? node.size[0] : MIN_NODE_WIDTH;
-        const curH = typeof node.size?.[1] === "number" ? node.size[1] : 0;
-
-        const targetW = Math.max(MIN_NODE_WIDTH, curW, req[0] || 0);
-        const targetH = Math.max(0, req[1] || 0);
-
-        if (targetW !== curW || targetH !== curH) {
-            node.setSize([targetW, targetH]);
-        }
-
-        const g = getGraphOfNode(node, ctx);
-        if (ctx && g) ctx.dirtyGraphs.add(g);
-        else node.setDirtyCanvas?.(true, true);
+function makePassThroughSlot(label = "BUNDLE", links = []) {
+    const clean = (typeof label === "string" && label.trim()) ? label.trim() : "BUNDLE";
+    return {
+        name: "BUNDLE",
+        label: clean,
+        type: "BUNDLE",
+        links: [...links],
+        _bundleItemIndex: -1,
+        color_on: BUNDLE_COLOR,
+        color_off: BUNDLE_COLOR,
     };
-
-    apply();
-    requestAnimationFrame(apply);
 }
 
-function removeLinkRecord(graph, linkId, ctx = null) {
-    for (const g of [graph, app.graph]) {
-        if (!g?.links) continue;
-        if (g.links instanceof Map) g.links.delete(linkId);
-        else if (typeof g.links === "object") delete g.links[linkId];
+function applyBundleInputLabel(node, bundleLabel) {
+    const inputSlot = node?.inputs?.[0];
+    if (!inputSlot) return;
+    const clean = (typeof bundleLabel === "string" && bundleLabel.trim()) ? bundleLabel.trim() : "bundle";
+    inputSlot.name = "bundle";
+    inputSlot.label = clean;
+    applyBundleStyle(inputSlot);
+}
+
+function getBundlerLabel(bundler) {
+    const out = bundler?.outputs?.[0];
+    const propLabel = typeof bundler?.properties?.customOutputLabel === "string"
+        ? bundler.properties.customOutputLabel.trim()
+        : "";
+    const cur = typeof out?.label === "string" ? out.label.trim() : "";
+    if (cur && cur !== "BUNDLE" && !/^output_\d+$/i.test(cur)) {
+        return cur;
     }
-    if (ctx) ctx.links.delete(`${graph?.id ?? "root"}:${linkId}`);
+    return propLabel || "BUNDLE";
 }
 
-function detachSlotLinks(slot, graph, ctx = null) {
-    if (!slot) return;
-    for (const linkId of [...getSlotLinks(slot)]) {
-        const link = getLink(graph, linkId, ctx);
-        if (link) {
-            const target = getNode(graph, link.target_id, ctx);
-            if (target?.inputs?.[link.target_slot]?.link === linkId) {
-                target.inputs[link.target_slot].link = null;
-            }
-            removeLinkRecord(graph, linkId, ctx);
-            if (target && ctx) ctx.dirtyGraphs.add(getGraphOfNode(target, ctx));
-        }
-    }
-    slot.links = [];
-    if (graph && ctx) ctx.dirtyGraphs.add(graph);
-}
+/* ---------------- BUNDLER ---------------- */
 
-/* ---------------- BUNDLER LOGIC ---------------- */
+function syncBundlerInputs(bundler) {
+    bundler.inputs = bundler.inputs || [];
+    if (bundler.inputs.length === 0) bundler.addInput("input_1", "*");
 
-function syncBundlerInputs(bundlerNode) {
-    bundlerNode.inputs = bundlerNode.inputs || [];
-    if (bundlerNode.inputs.length === 0) bundlerNode.addInput("input_1", "*");
-
-    while (bundlerNode.inputs.length < MAX_SLOTS) {
-        const last = bundlerNode.inputs[bundlerNode.inputs.length - 1];
+    while (bundler.inputs.length < MAX_SLOTS) {
+        const last = bundler.inputs[bundler.inputs.length - 1];
         if (last?.link != null) {
-            bundlerNode.addInput(`input_${bundlerNode.inputs.length + 1}`, "*");
+            bundler.addInput(`input_${bundler.inputs.length + 1}`, "*");
         } else {
             break;
         }
     }
 
-    while (bundlerNode.inputs.length > 1) {
-        const lastIdx = bundlerNode.inputs.length - 1;
-        const prevIdx = bundlerNode.inputs.length - 2;
-        if (bundlerNode.inputs[lastIdx]?.link == null && bundlerNode.inputs[prevIdx]?.link == null) {
-            bundlerNode.removeInput(lastIdx);
+    while (bundler.inputs.length > 1) {
+        const lastIdx = bundler.inputs.length - 1;
+        const prevIdx = bundler.inputs.length - 2;
+        if (bundler.inputs[lastIdx]?.link == null && bundler.inputs[prevIdx]?.link == null) {
+            bundler.removeInput(lastIdx);
         } else {
             break;
         }
     }
 }
 
-function syncBundlerOutput(bundlerNode) {
-    const out = bundlerNode?.outputs?.[0];
+function syncBundlerOutput(bundler) {
+    const out = bundler?.outputs?.[0];
     if (!out) return;
-    bundlerNode.properties = bundlerNode.properties || {};
+    bundler.properties = bundler.properties || {};
     const cur = typeof out.label === "string" ? out.label.trim() : "";
     if (cur && cur !== "BUNDLE" && !/^output_\d+$/i.test(cur)) {
-        bundlerNode.properties.customOutputLabel = cur;
+        bundler.properties.customOutputLabel = cur;
     } else if (cur === "BUNDLE") {
-        delete bundlerNode.properties.customOutputLabel;
+        delete bundler.properties.customOutputLabel;
     }
     out.type = "BUNDLE";
-    out.label = bundlerNode.properties.customOutputLabel || "BUNDLE";
+    out.label = bundler.properties.customOutputLabel || "BUNDLE";
     applyBundleStyle(out);
 }
 
-function computeBundlerState(bundlerNode, ctx = null) {
+function computeBundlerState(bundler) {
     const metaMap = {};
     const items = [];
 
-    for (let i = 0; i < bundlerNode.inputs.length; i++) {
-        const slot = bundlerNode.inputs[i];
+    for (let i = 0; i < bundler.inputs.length; i++) {
+        const slot = bundler.inputs[i];
         const connected = Boolean(slot && slot.link != null);
-        const info = connected ? getUpstreamInfo(bundlerNode, i, ctx) : { type: "*", name: null };
+        const info = connected ? getUpstreamInfo(bundler, i) : { type: "*", name: null };
 
         slot.name = `input_${i + 1}`;
         slot.label = formatLabel(info.name, `input_${i + 1}`, false);
@@ -501,90 +412,51 @@ function computeBundlerState(bundlerNode, ctx = null) {
         }
     }
 
-    bundlerNode.properties = bundlerNode.properties || {};
-    bundlerNode.properties.wireMeta = metaMap;
-    const widget = bundlerNode.widgets?.find((w) => w.name === "wire_meta");
+    bundler.properties = bundler.properties || {};
+    bundler.properties.wireMeta = metaMap;
+    const widget = bundler.widgets?.find((w) => w.name === "wire_meta");
     if (widget) widget.value = JSON.stringify(metaMap);
 
-    return items.length > 0 ? items : [{ type: "*", name: null }];
+    return {
+        items: items.length > 0 ? items : [{ type: "*", name: null }],
+        bundleLabel: getBundlerLabel(bundler),
+    };
 }
 
-function syncBundler(bundlerNode, ctx = null) {
-    if (!bundlerNode || bundlerNode.comfyClass !== NODE_BUNDLER) return;
-    syncBundlerOutput(bundlerNode);
-    syncBundlerInputs(bundlerNode);
-    computeBundlerState(bundlerNode, ctx);
-    growNodeToFit(bundlerNode, ctx);
+function syncBundler(bundler) {
+    if (!bundler || bundler.comfyClass !== NODE_BUNDLER) return;
+    syncBundlerOutput(bundler);
+    syncBundlerInputs(bundler);
+    computeBundlerState(bundler);
+    fitNodeSize(bundler, false);
 }
 
-/* ---------------- UNBUNDLER LOGIC ---------------- */
+/* ---------------- UNBUNDLER ---------------- */
 
 function syncActiveIndicesWidget(node, activeIndices) {
-    if (!Array.isArray(node?.widgets)) return;
-    const idxWidget = node.widgets.find((w) => w.name === "active_item_indices");
-    if (idxWidget) {
-        idxWidget.value = Array.isArray(activeIndices) ? JSON.stringify(activeIndices) : "";
-        idxWidget.hidden = true;
-        idxWidget.computeSize = () => [0, -4];
-    }
+    const widget = node?.widgets?.find((w) => w.name === "active_item_indices");
+    if (!widget) return;
+    widget.value = Array.isArray(activeIndices) ? JSON.stringify(activeIndices) : "";
+    widget.hidden = true;
+    widget.computeSize = () => [0, -4];
 }
 
-function collectOutboundLinksBySlot(unbundlerNode, graph, ctx = null) {
-    const bySlot = new Map();
-    if (!unbundlerNode) return bySlot;
-
-    const seenLinks = new Set();
-    for (const g of getGraphs(graph)) {
-        for (const link of getLinksOfGraph(g)) {
-            if (!link || link.id == null || seenLinks.has(link.id)) continue;
-            if (link.origin_id !== unbundlerNode.id && String(link.origin_id) !== String(unbundlerNode.id)) {
-                continue;
-            }
-            seenLinks.add(link.id);
-
-            const slotIdx = Number(link.origin_slot);
-            if (Number.isInteger(slotIdx) && slotIdx >= 0) {
-                if (!bySlot.has(slotIdx)) bySlot.set(slotIdx, []);
-                bySlot.get(slotIdx).push(link.id);
-                ctx?.links?.set(`${g?.id ?? "root"}:${link.id}`, link);
-            }
-        }
-    }
-
-    return bySlot;
-}
-
-function mapLinksToPreviousSlots(prevOutputs, graphLinksBySlot) {
-    const mergedByOldSlot = new Map();
-    const maxSlots = Math.max(prevOutputs.length, ...graphLinksBySlot.keys(), -1) + 1;
-
-    for (let idx = 0; idx < maxSlots; idx++) {
-        const slotLinks = idx < prevOutputs.length ? getSlotLinks(prevOutputs[idx]) : [];
-        const graphLinks = graphLinksBySlot.get(idx) || [];
-        const combined = [...new Set([...slotLinks, ...graphLinks])];
-        if (combined.length > 0) {
-            mergedByOldSlot.set(idx, combined);
-        }
-    }
-    return mergedByOldSlot;
-}
-
-function getConnectedInputIndex(bundlerNode, connectedOrdinal) {
-    if (!bundlerNode || !Array.isArray(bundlerNode.inputs)) return -1;
+function getConnectedBundlerInputIdx(bundler, ordinal) {
+    if (!bundler || !Array.isArray(bundler.inputs)) return -1;
     let seen = 0;
-    for (let i = 0; i < bundlerNode.inputs.length; i++) {
-        if (bundlerNode.inputs[i]?.link != null) {
-            if (seen === connectedOrdinal) return i;
+    for (let i = 0; i < bundler.inputs.length; i++) {
+        if (bundler.inputs[i]?.link != null) {
+            if (seen === ordinal) return i;
             seen += 1;
         }
     }
     return -1;
 }
 
-function resolveOriginBundler(node, outSlotIdx = 0, visited = new Set(), ctx = null) {
+function resolveOriginBundler(node, outSlotIdx = 0, visited = new Set()) {
     if (!node) return null;
-    const g = getGraphOfNode(node, ctx);
-    const key = `${g?.id ?? "root"}:${node.id}:out:${outSlotIdx}`;
+    const graph = node.graph || app.canvas?.graph || app.graph;
+    const key = `${graph?.id ?? "root"}:${node.id}:out:${outSlotIdx}`;
     if (visited.has(key)) return null;
     const nextVisited = new Set(visited);
     nextVisited.add(key);
@@ -593,81 +465,96 @@ function resolveOriginBundler(node, outSlotIdx = 0, visited = new Set(), ctx = n
         if (!outSlotIdx) return node;
         const slot = node.outputs?.[outSlotIdx];
         const ord = typeof slot?._bundleItemIndex === "number" ? slot._bundleItemIndex : outSlotIdx - 1;
-        const inIdx = getConnectedInputIndex(node, ord);
+        const inIdx = getConnectedBundlerInputIdx(node, ord);
         if (inIdx === -1) return null;
-        const up = traceUpstream(node, inIdx, nextVisited, ctx);
-        return up?.node ? resolveOriginBundler(up.node, up.slotIndex, nextVisited, ctx) : null;
+        const up = traceUpstream(node, inIdx, nextVisited);
+        return up?.node ? resolveOriginBundler(up.node, up.slotIndex, nextVisited) : null;
     }
 
     if (node.comfyClass === NODE_UNBUNDLER) {
-        const up = traceUpstream(node, 0, nextVisited, ctx);
+        const up = traceUpstream(node, 0, nextVisited);
         if (!up?.node) return null;
-
-        // Pass-through BUNDLE is always slot 0 on UnbundleWires
         if (outSlotIdx === 0) {
-            return resolveOriginBundler(up.node, up.slotIndex, nextVisited, ctx);
+            return resolveOriginBundler(up.node, up.slotIndex, nextVisited);
         }
-
-        const srcBundler = resolveOriginBundler(up.node, up.slotIndex, nextVisited, ctx);
+        const srcBundler = resolveOriginBundler(up.node, up.slotIndex, nextVisited);
         if (!srcBundler || srcBundler.comfyClass !== NODE_BUNDLER) return null;
-
         const slot = node.outputs?.[outSlotIdx];
         const ord = typeof slot?._bundleItemIndex === "number" ? slot._bundleItemIndex : outSlotIdx - 1;
-        const inIdx = getConnectedInputIndex(srcBundler, ord);
+        const inIdx = getConnectedBundlerInputIdx(srcBundler, ord);
         if (inIdx === -1) return null;
-        const nested = traceUpstream(srcBundler, inIdx, nextVisited, ctx);
-        return nested?.node ? resolveOriginBundler(nested.node, nested.slotIndex, nextVisited, ctx) : null;
+        const nested = traceUpstream(srcBundler, inIdx, nextVisited);
+        return nested?.node ? resolveOriginBundler(nested.node, nested.slotIndex, nextVisited) : null;
     }
 
     return null;
 }
 
-function resolveUpstreamItems(unbundlerNode, visited = new Set(), ctx = null) {
-    if (!unbundlerNode) return null;
-    const g = getGraphOfNode(unbundlerNode, ctx);
-    const key = `${g?.id ?? "root"}:${unbundlerNode.id}`;
+function resolveUpstreamBundle(unbundler, visited = new Set()) {
+    if (!unbundler) return null;
+    const graph = unbundler.graph || app.canvas?.graph || app.graph;
+    const key = `${graph?.id ?? "root"}:${unbundler.id}`;
     if (visited.has(key)) return null;
     const nextVisited = new Set(visited);
     nextVisited.add(key);
 
-    const up = traceUpstream(unbundlerNode, 0, nextVisited, ctx);
+    const up = traceUpstream(unbundler, 0, nextVisited);
     if (!up?.node) return null;
+
+    const boundaryLabel = extractLabelFromSlot(up.boundarySlot);
 
     if (up.node.comfyClass === NODE_BUNDLER) {
         syncBundlerInputs(up.node);
-        return computeBundlerState(up.node, ctx);
+        const state = computeBundlerState(up.node);
+        return {
+            items: state.items,
+            bundleLabel: boundaryLabel || state.bundleLabel,
+        };
     }
 
     if (up.node.comfyClass === NODE_UNBUNDLER) {
-        const srcBundler = resolveOriginBundler(up.node, up.slotIndex, nextVisited, ctx);
+        const srcBundler = resolveOriginBundler(up.node, up.slotIndex, nextVisited);
+        const parentLabel =
+            up.node.properties?.bundleLabel ||
+            extractLabelFromSlot(up.node.outputs?.[up.slotIndex]) ||
+            null;
         if (srcBundler?.comfyClass === NODE_BUNDLER) {
             syncBundlerInputs(srcBundler);
-            return computeBundlerState(srcBundler, ctx);
+            const state = computeBundlerState(srcBundler);
+            return {
+                items: state.items,
+                bundleLabel: boundaryLabel || (parentLabel && parentLabel !== "BUNDLE" ? parentLabel : state.bundleLabel),
+            };
         }
         if (Array.isArray(up.node.properties?.wireItems) && up.node.properties.wireItems.length > 0) {
-            return up.node.properties.wireItems;
+            return {
+                items: up.node.properties.wireItems,
+                bundleLabel: boundaryLabel || parentLabel || "BUNDLE",
+            };
         }
     }
 
+    if (boundaryLabel) {
+        return { items: null, bundleLabel: boundaryLabel };
+    }
     return null;
 }
 
 function sanitizeCustomLabels(rawLabels, items) {
     if (!rawLabels || typeof rawLabels !== "object") return {};
-    const autoLabels = new Set(
+    const autoSet = new Set(
         items.map((item, idx) => formatLabel(item?.name, `output_${idx + 1}`, true))
     );
     const cleaned = {};
     for (const [key, val] of Object.entries(rawLabels)) {
         const idx = Number(key);
-        if (!Number.isInteger(idx) || idx < 0 || idx >= items.length) continue;
-        if (typeof val !== "string") continue;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= items.length || typeof val !== "string") continue;
         const trimmed = val.trim();
         if (!trimmed) continue;
         const upper = trimmed.toUpperCase();
         const isBundleItem = isBundleType(items[idx]?.type);
         if (!isBundleItem && upper === "BUNDLE") continue;
-        if (autoLabels.has(upper) && upper !== formatLabel(items[idx]?.name, `output_${idx + 1}`, true)) {
+        if (autoSet.has(upper) && upper !== formatLabel(items[idx]?.name, `output_${idx + 1}`, true)) {
             continue;
         }
         cleaned[idx] = trimmed;
@@ -675,121 +562,149 @@ function sanitizeCustomLabels(rawLabels, items) {
     return cleaned;
 }
 
-function parseSavedActiveIndices(node, itemCount) {
-    const widget = node?.widgets?.find((w) => w.name === "active_item_indices");
-    if (!widget || typeof widget.value !== "string" || !widget.value.trim()) return null;
-    try {
-        const parsed = JSON.parse(widget.value);
-        if (!Array.isArray(parsed)) return null;
-        return parsed.filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < itemCount);
-    } catch {
-        return null;
+/**
+ * Captures each link's bundle item index (-1 = pass-through, 0..N-1 = item index)
+ * BEFORE `node.outputs` is modified, using `_bundleItemIndex` first and falling
+ * back to `slotIdx - 1` (or persisted `_linkItemMap`).
+ */
+function collectLinksByBundleItem(node, graph, prevOutputs) {
+    const passLinks = new Set();
+    const byItem = new Map();
+    const assignedLinks = new Set();
+
+    const storedMap =
+        node.properties?._linkItemMap && typeof node.properties._linkItemMap === "object"
+            ? node.properties._linkItemMap
+            : {};
+    const nextMap = {};
+
+    const getItemIdxForSlot = (slotIdx) => {
+        if (slotIdx === 0) return -1;
+        const slot = prevOutputs[slotIdx];
+        if (typeof slot?._bundleItemIndex === "number") {
+            return slot._bundleItemIndex;
+        }
+        return slotIdx - 1;
+    };
+
+    const assign = (linkId, fallbackSlotIdx) => {
+        if (linkId == null || assignedLinks.has(linkId)) return;
+        const link = findLink(graph, linkId);
+        if (!link || String(link.origin_id) !== String(node.id)) return;
+
+        assignedLinks.add(linkId);
+        const mapped = storedMap[String(linkId)];
+        const itemIdx =
+            typeof mapped === "number" && Number.isInteger(mapped)
+                ? mapped
+                : getItemIdxForSlot(fallbackSlotIdx);
+
+        nextMap[String(linkId)] = itemIdx;
+        if (itemIdx === -1) {
+            passLinks.add(linkId);
+        } else if (itemIdx >= 0) {
+            if (!byItem.has(itemIdx)) byItem.set(itemIdx, new Set());
+            byItem.get(itemIdx).add(linkId);
+        }
+    };
+
+    for (let slotIdx = 0; slotIdx < prevOutputs.length; slotIdx++) {
+        for (const linkId of getSlotLinkIds(prevOutputs[slotIdx])) {
+            assign(linkId, slotIdx);
+        }
+    }
+
+    for (const g of getGraphs(graph)) {
+        for (const link of getGraphLinks(g)) {
+            if (!link || link.id == null || assignedLinks.has(link.id)) continue;
+            if (String(link.origin_id) !== String(node.id)) continue;
+            const slotIdx = Number(link.origin_slot);
+            assign(link.id, Number.isInteger(slotIdx) && slotIdx >= 0 ? slotIdx : 0);
+        }
+    }
+
+    node.properties._linkItemMap = nextMap;
+    return { passLinks: [...passLinks], byItem };
+}
+
+function applyLinksAndOriginSlots(node, graph) {
+    for (let outIdx = 0; outIdx < node.outputs.length; outIdx++) {
+        const slot = node.outputs[outIdx];
+        const validIds = [];
+        for (const linkId of getSlotLinkIds(slot)) {
+            const link = findLink(graph, linkId);
+            if (!link) continue;
+            if (String(link.origin_id) === String(node.id)) {
+                link.origin_slot = outIdx;
+                if (isSafeToMutateLinks()) link.type = slot.type;
+            }
+            validIds.push(linkId);
+        }
+        slot.links = validIds;
+    }
+
+    // Also ensure every link in graph.links originating from `node` points to its matching slot
+    for (const g of getGraphs(graph)) {
+        for (const link of getGraphLinks(g)) {
+            if (!link || String(link.origin_id) !== String(node.id)) continue;
+            const itemIdx = node.properties?._linkItemMap?.[String(link.id)];
+            if (typeof itemIdx !== "number") continue;
+            const targetOutIdx = node.outputs.findIndex((s) => s._bundleItemIndex === itemIdx);
+            if (targetOutIdx !== -1) {
+                link.origin_slot = targetOutIdx;
+                if (!node.outputs[targetOutIdx].links.includes(link.id)) {
+                    node.outputs[targetOutIdx].links.push(link.id);
+                }
+            }
+        }
     }
 }
 
-function renderUnbundlerOutputs(unbundlerNode, ctx = null) {
-    if (!unbundlerNode || unbundlerNode.comfyClass !== NODE_UNBUNDLER) return;
+function renderUnbundlerOutputs(node, allowShrink = false) {
+    if (!node || node.comfyClass !== NODE_UNBUNDLER) return;
 
-    unbundlerNode.properties = unbundlerNode.properties || {};
-    if (typeof unbundlerNode.properties.hideUnusedOutputs !== "boolean") {
-        unbundlerNode.properties.hideUnusedOutputs = false;
+    node.properties = node.properties || {};
+    if (typeof node.properties.hideUnusedOutputs !== "boolean") {
+        node.properties.hideUnusedOutputs = false;
     }
 
-    if (unbundlerNode.inputs?.[0]) {
-        applyBundleStyle(unbundlerNode.inputs[0]);
-    }
+    const bundleLabel =
+        typeof node.properties.bundleLabel === "string" && node.properties.bundleLabel.trim()
+            ? node.properties.bundleLabel.trim()
+            : "BUNDLE";
 
-    const hideUnused = Boolean(unbundlerNode.properties.hideUnusedOutputs);
-    const items = Array.isArray(unbundlerNode.properties.wireItems)
-        ? unbundlerNode.properties.wireItems.slice(0, MAX_SLOTS)
+    applyBundleInputLabel(node, bundleLabel);
+
+    const hideUnused = Boolean(node.properties.hideUnusedOutputs);
+    const items = Array.isArray(node.properties.wireItems)
+        ? node.properties.wireItems.slice(0, MAX_SLOTS)
         : [];
-    const customLabels = sanitizeCustomLabels(unbundlerNode.properties.customOutputLabels, items);
-    unbundlerNode.properties.customOutputLabels = customLabels;
+    const customLabels = sanitizeCustomLabels(node.properties.customOutputLabels, items);
+    node.properties.customOutputLabels = customLabels;
 
-    const graph = getGraphOfNode(unbundlerNode, ctx);
-    const prevOutputs = Array.isArray(unbundlerNode.outputs) ? unbundlerNode.outputs : [];
-    const graphLinksBySlot = collectOutboundLinksBySlot(unbundlerNode, graph, ctx);
-    const linksByOldSlot = mapLinksToPreviousSlots(prevOutputs, graphLinksBySlot);
+    const graph = node.graph || app.canvas?.graph || app.graph;
+    const prevOutputs = Array.isArray(node.outputs) ? node.outputs : [];
+    const { passLinks, byItem } = collectLinksByBundleItem(node, graph, prevOutputs);
 
-    const savedActiveIndices = hideUnused ? parseSavedActiveIndices(unbundlerNode, items.length) : null;
-    let passSlotLinks = [];
-    const itemSlotLinks = new Map();
-    const linkedItemIndices = new Set();
-
-    const hasLeadingPassSlot =
-        prevOutputs[0]?._bundleItemIndex === -1 ||
-        prevOutputs[0]?.name === "BUNDLE" ||
-        isBundleType(prevOutputs[0]?.type);
-
-    const slotCount = Math.max(prevOutputs.length, ...linksByOldSlot.keys(), -1) + 1;
-    for (let i = 0; i < slotCount; i++) {
-        const slot = prevOutputs[i] || null;
-        const links = linksByOldSlot.get(i) || [];
-
-        const isPassSlot =
-            slot?._bundleItemIndex === -1 ||
-            (slot?._bundleItemIndex == null && i === 0 && hasLeadingPassSlot);
-
-        if (isPassSlot) {
-            passSlotLinks = [...new Set([...passSlotLinks, ...links])];
-            continue;
-        }
-
-        const itemOffset = hasLeadingPassSlot && i > 0 ? i - 1 : i;
-        const itemIdx =
-            typeof slot?._bundleItemIndex === "number" && slot._bundleItemIndex >= 0
-                ? slot._bundleItemIndex
-                : (savedActiveIndices && itemOffset >= 0 && itemOffset < savedActiveIndices.length
-                    ? savedActiveIndices[itemOffset]
-                    : itemOffset);
-
-        if (itemIdx >= 0 && itemIdx < items.length) {
-            const existing = itemSlotLinks.get(itemIdx) || [];
-            itemSlotLinks.set(itemIdx, [...new Set([...existing, ...links])]);
-            if (links.length > 0) {
-                linkedItemIndices.add(itemIdx);
-            }
+    const activeIndices = [];
+    for (let i = 0; i < items.length; i++) {
+        const hasLinks = (byItem.get(i)?.size || 0) > 0;
+        if (!hideUnused || hasLinks) {
+            activeIndices.push(i);
         }
     }
 
-    const activeItemIndices = [];
-    for (let idx = 0; idx < items.length; idx++) {
-        if (!hideUnused || linkedItemIndices.has(idx)) {
-            activeItemIndices.push(idx);
-        }
-    }
+    syncActiveIndicesWidget(node, hideUnused ? activeIndices : null);
 
-    syncActiveIndicesWidget(unbundlerNode, hideUnused ? activeItemIndices : null);
-
-    if (isSafeToMutateLinks()) {
-        const activeSet = new Set(activeItemIndices);
-        for (const [idx, links] of itemSlotLinks.entries()) {
-            if (!activeSet.has(idx)) {
-                detachSlotLinks({ links }, graph, ctx);
-            }
-        }
-    }
-
-    const nextOutputs = [
-        {
-            name: "BUNDLE",
-            label: "BUNDLE",
-            type: "BUNDLE",
-            links: [...passSlotLinks],
-            _bundleItemIndex: -1,
-            color_on: BUNDLE_COLOR,
-            color_off: BUNDLE_COLOR,
-        },
-    ];
-
-    for (const itemIdx of activeItemIndices) {
+    const nextOutputs = [makePassThroughSlot(bundleLabel, passLinks)];
+    for (const itemIdx of activeIndices) {
         const info = items[itemIdx] || { type: "*", name: null };
         const isItemBundle = isBundleType(info.type);
         const type = isItemBundle ? "BUNDLE" : (info.type || "*");
         const autoLabel = formatLabel(info.name, `output_${itemIdx + 1}`, true);
 
         let label = customLabels[itemIdx] || autoLabel;
-        if (!isItemBundle && String(label).trim().toUpperCase() === "BUNDLE") {
+        if (!isItemBundle && label.trim().toUpperCase() === "BUNDLE") {
             label = `OUTPUT_${itemIdx + 1}`;
         }
 
@@ -797,80 +712,65 @@ function renderUnbundlerOutputs(unbundlerNode, ctx = null) {
             name: label,
             label,
             type,
-            links: [...(itemSlotLinks.get(itemIdx) || [])],
+            links: [...(byItem.get(itemIdx) || [])],
             _bundleItemIndex: itemIdx,
         };
-
-        if (isItemBundle) {
-            applyBundleStyle(slotObj);
-        }
+        if (isItemBundle) applyBundleStyle(slotObj);
         nextOutputs.push(slotObj);
     }
 
-    unbundlerNode.outputs = nextOutputs;
+    node.outputs = nextOutputs;
+    applyLinksAndOriginSlots(node, graph);
 
-    for (let outIdx = 0; outIdx < unbundlerNode.outputs.length; outIdx++) {
-        const slot = unbundlerNode.outputs[outIdx];
-        for (const linkId of [...getSlotLinks(slot)]) {
-            const link = getLink(graph, linkId, ctx);
-            if (!link) continue;
-            if (link.origin_id === unbundlerNode.id) {
-                link.origin_slot = outIdx;
-                if (isSafeToMutateLinks()) {
-                    link.type = slot.type;
-                }
-            }
-        }
-    }
-    growNodeToFit(unbundlerNode, ctx);
+    // Re-apply on next animation frame in case ComfyUI/LiteGraph mutates slot.links or origin_slot right after
+    requestAnimationFrame(() => {
+        if (!Array.isArray(node.outputs)) return;
+        applyLinksAndOriginSlots(node, node.graph || app.canvas?.graph || app.graph);
+    });
+
+    fitNodeSize(node, allowShrink);
 }
 
-function resetPastedUnbundler(node, ctx = null) {
+function resetPastedUnbundler(node) {
     if (!node || node.comfyClass !== NODE_UNBUNDLER) return false;
     node._bundleJustPasted = false;
 
     if (node.inputs?.[0]?.link != null) {
-        syncUnbundler(node, ctx);
+        syncUnbundler(node, true);
         return true;
     }
 
     node.properties = node.properties || {};
     node.properties.wireItems = [];
     node.properties.customOutputLabels = {};
+    node.properties.bundleLabel = "BUNDLE";
     node.properties.hideUnusedOutputs = false;
-    node.outputs = [
-        {
-            name: "BUNDLE",
-            label: "BUNDLE",
-            type: "BUNDLE",
-            links: [],
-            _bundleItemIndex: -1,
-            color_on: BUNDLE_COLOR,
-            color_off: BUNDLE_COLOR,
-        },
-    ];
-
-    if (node.inputs?.[0]) {
-        applyBundleStyle(node.inputs[0]);
-    }
+    node.properties._linkItemMap = {};
+    node.outputs = [makePassThroughSlot("BUNDLE")];
+    applyBundleInputLabel(node, "bundle");
     syncActiveIndicesWidget(node, null);
-    growNodeToFit(node, ctx);
+    fitNodeSize(node, true);
     return true;
 }
 
-function syncUnbundler(node, ctx = null) {
+function syncUnbundler(node, allowShrink = false) {
     if (!node || node.comfyClass !== NODE_UNBUNDLER) return;
-
     if (node._bundleJustPasted) {
-        resetPastedUnbundler(node, ctx);
+        resetPastedUnbundler(node);
         return;
     }
 
     node.properties = node.properties || {};
-    const resolved = resolveUpstreamItems(node, new Set(), ctx);
+    const resolved = resolveUpstreamBundle(node);
 
-    if (resolved && resolved.length > 0) {
-        const nextItems = resolved.slice(0, MAX_SLOTS).map(({ type, name }) => ({ type, name }));
+    if (resolved?.bundleLabel) {
+        node.properties.bundleLabel = resolved.bundleLabel;
+    } else if (node.inputs?.[0]?.link == null) {
+        node.properties.bundleLabel = "BUNDLE";
+    }
+
+    if (resolved?.items && resolved.items.length > 0) {
+        const nextItems = resolved.items.slice(0, MAX_SLOTS).map(({ type, name }) => ({ type, name }));
         node.properties.wireItems = nextItems;
         node.properties.customOutputLabels = sanitizeCustomLabels(
             node.properties.customOutputLabels,
@@ -884,39 +784,48 @@ function syncUnbundler(node, ctx = null) {
         node.properties.wireItems = [{ type: "*", name: null }];
     }
 
-    renderUnbundlerOutputs(node, ctx);
+    renderUnbundlerOutputs(node, allowShrink);
 }
 
-/* ---------------- GRAPH SYNC & HOOKS ---------------- */
+/* ---------------- SYNC & HOOKS ---------------- */
 
 function syncAll(preferredGraph = null) {
-    const ctx = createContext();
     const bundlers = [];
     const unbundlers = [];
+    const graphs = new Set();
     const seen = new Set();
 
     for (const g of getGraphs(preferredGraph)) {
-        walkNodes(g, (node) => {
+        walkAllNodes(g, (node, ng) => {
             if (seen.has(node)) return;
             seen.add(node);
+            if (ng) graphs.add(ng);
             if (node.comfyClass === NODE_BUNDLER) bundlers.push(node);
             else if (node.comfyClass === NODE_UNBUNDLER) {
                 attachUnbundlerHooks(node);
                 unbundlers.push(node);
             }
-        }, new Set(), ctx);
+        });
     }
 
-    for (const b of bundlers) syncBundler(b, ctx);
-    for (let pass = 0; pass < unbundlers.length + 1; pass++) {
-        const before = unbundlers.map((u) => JSON.stringify((u.outputs || []).map((o) => [o.name, o.type, o._bundleItemIndex])));
-        for (const u of unbundlers) syncUnbundler(u, ctx);
-        const after = unbundlers.map((u) => JSON.stringify((u.outputs || []).map((o) => [o.name, o.type, o._bundleItemIndex])));
-        if (before.every((v, idx) => v === after[idx])) break;
+    for (const b of bundlers) syncBundler(b);
+
+    const snapshot = () =>
+        unbundlers.map((u) =>
+            JSON.stringify((u.outputs || []).map((o) => [o.name, o.label, o.type, o._bundleItemIndex]))
+        );
+
+    for (let pass = 0; pass <= unbundlers.length; pass++) {
+        const before = snapshot();
+        for (const u of unbundlers) syncUnbundler(u);
+        if (before.every((v, i) => v === snapshot()[i])) break;
     }
 
-    for (const g of ctx.dirtyGraphs) colorBundleLinks(g, ctx);
-    flushContext(ctx);
+    registerBundleColor();
+    for (const g of graphs) {
+        colorBundleLinks(g);
+        g.setDirtyCanvas?.(true, true);
+    }
 }
 
 function scheduleSync(preferredGraph = null) {
@@ -935,7 +844,7 @@ function attachUnbundlerHooks(node) {
     const origConn = node.onConnectionsChange;
     node.onConnectionsChange = function (...args) {
         const res = origConn?.apply(this, args);
-        growNodeToFit(this);
+        fitNodeSize(this, false);
         if (!isConfiguring) scheduleSync(this.graph);
         return res;
     };
@@ -962,19 +871,14 @@ function attachUnbundlerHooks(node) {
     node.getExtraMenuOptions = function (_canvas, options) {
         origMenu?.apply(this, arguments);
         const hide = Boolean(this.properties?.hideUnusedOutputs);
-
-        options.push(
-            null,
-            {
-                content: `${hide ? "✓ " : "  "}Unbundle: Hide Unused Outputs`,
-                callback: () => {
-                    this.properties.hideUnusedOutputs = !hide;
-                    syncUnbundler(this);
-                    refitHeightToOutputs(this);
-                    scheduleSync(this.graph);
-                },
-            }
-        );
+        options.push(null, {
+            content: `${hide ? "✓ " : "  "}Unbundle: Hide Unused Outputs`,
+            callback: () => {
+                this.properties.hideUnusedOutputs = !hide;
+                renderUnbundlerOutputs(this, true);
+                scheduleSync(this.graph);
+            },
+        });
     };
 }
 
@@ -997,14 +901,15 @@ function installCanvasHooks() {
                 const graph = this.graph || app.graph;
                 const beforeIds = new Set((graph?._nodes || graph?.nodes || []).map((n) => n?.id));
                 const res = orig.apply(this, args);
-                for (const n of (graph?._nodes || graph?.nodes || [])) {
-                    if (n?.comfyClass === NODE_UNBUNDLER && !beforeIds.has(n.id)) {
-                        n._bundleJustPasted = true;
-                        resetPastedUnbundler(n);
-                    }
+                const newlyAdded = (graph?._nodes || graph?.nodes || []).filter(
+                    (n) => n?.comfyClass === NODE_UNBUNDLER && !beforeIds.has(n.id)
+                );
+                for (const n of newlyAdded) {
+                    n._bundleJustPasted = true;
+                    resetPastedUnbundler(n);
                 }
                 requestAnimationFrame(() => {
-                    for (const n of (graph?._nodes || graph?.nodes || [])) {
+                    for (const n of graph?._nodes || graph?.nodes || []) {
                         if (n?.comfyClass === NODE_UNBUNDLER && n._bundleJustPasted) {
                             resetPastedUnbundler(n);
                         }
@@ -1050,6 +955,20 @@ function installCanvasHooks() {
             }
         }
     }
+}
+
+function applyInitialSize(node, width = MIN_NODE_WIDTH, height = MIN_NODE_HEIGHT) {
+    if (!node || typeof node.setSize !== "function") return;
+    const apply = () => {
+        const curW = typeof node.size?.[0] === "number" ? node.size[0] : 0;
+        const curH = typeof node.size?.[1] === "number" ? node.size[1] : 0;
+        if (width !== curW || height !== curH) {
+            node.setSize([width, height]);
+        }
+        node.setDirtyCanvas?.(true, true);
+    };
+    apply();
+    requestAnimationFrame(apply);
 }
 
 app.registerExtension({
@@ -1098,10 +1017,11 @@ app.registerExtension({
             const origConn = node.onConnectionsChange;
             node.onConnectionsChange = function (...args) {
                 const res = origConn?.apply(this, args);
-                growNodeToFit(this);
+                fitNodeSize(this, false);
                 if (!isConfiguring) scheduleSync(this.graph);
                 return res;
             };
+            applyInitialSize(node, MIN_NODE_WIDTH, MIN_NODE_HEIGHT);
         }
 
         if (node.comfyClass === NODE_UNBUNDLER) {
@@ -1110,24 +1030,17 @@ app.registerExtension({
             if (typeof node.properties.hideUnusedOutputs !== "boolean") {
                 node.properties.hideUnusedOutputs = false;
             }
+            if (!node.properties.bundleLabel) {
+                node.properties.bundleLabel = "BUNDLE";
+            }
             if (isPasting() && node.inputs?.[0]?.link == null) {
                 node._bundleJustPasted = true;
             }
-
-            node.outputs = [
-                {
-                    name: "BUNDLE",
-                    label: "BUNDLE",
-                    type: "BUNDLE",
-                    links: [],
-                    _bundleItemIndex: -1,
-                    color_on: BUNDLE_COLOR,
-                    color_off: BUNDLE_COLOR,
-                },
-            ];
-            if (node.inputs?.[0]) applyBundleStyle(node.inputs[0]);
+            node.outputs = [makePassThroughSlot(node.properties.bundleLabel)];
+            applyBundleInputLabel(node, node.properties.bundleLabel);
             attachUnbundlerHooks(node);
             syncActiveIndicesWidget(node, null);
+            applyInitialSize(node, MIN_NODE_WIDTH, MIN_NODE_HEIGHT);
         }
     },
 

@@ -1,4 +1,4 @@
-# ComfyUI Bundle Wires
+# ComfyUI SimpleBundler
 
 Combine multiple wires of any type into a single `BUNDLE` wire and unpack them anywhere in your workflow to speed up graph building and minimize visual clutter.
 
