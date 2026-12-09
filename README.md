@@ -18,6 +18,30 @@ Combine multiple wires of any type into a single `BUNDLE` wire and unpack them a
 - **Pass-Through BUNDLE:** The first output of **Unbundle Wires** is the `BUNDLE` itself, so the node also acts as a rerout.
 - **Hide Unused Outputs:** Via context menu, unused outputs can be hidden from the **Unbundle Wires** node.
 
+## Examples
+
+**Bundle Inputs into a single wire**
+
+<img src="images/Bundler.jpg" alt="Bundle Inputs into a single wire" width="800"/>
+<br>
+<br>
+
+**Split bundle into individual outputs inside Subgraph**
+
+<img src="images/Subgraph-Unbundler.jpg" alt="Split bundle into individual outputs inside Subgraph" width="800"/>
+<br>
+<br>
+
+**Nested bundles**
+
+<img src="images/Nested%20Bundles.jpg" alt="Nested bundles" width="800"/>
+<br>
+<br>
+
+**Hide Unused Outputs via context menu**
+
+<img src="images/context%20menu.jpg" alt="Hide Unused Outputs via context menu" width="200"/>
+
 ## Installation
 
 ### ComfyUI Nodes Manager
